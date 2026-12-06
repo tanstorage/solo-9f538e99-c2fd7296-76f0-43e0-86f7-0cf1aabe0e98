@@ -41,7 +41,7 @@ class ConfigIn(BaseModel):
 
 
 class PortReportIn(BaseModel):
-    """单个成员口录入的对端 LACP 通告信息。"""
+    """手动录入单个成员口的对端 LACP 通告信息（未配置双端协商时可用）。"""
 
     peer_system_id: str = Field(description="对端系统 ID")
     peer_agg_key: int = Field(ge=0, le=65535, description="对端聚合键")
@@ -59,6 +59,56 @@ class PortReportIn(BaseModel):
     @classmethod
     def _check_sys_ids(cls, v: str) -> str:
         return normalize_system_id(v)
+
+
+class LinkIn(BaseModel):
+    """配置单个成员口的双端 LACP 协商：本端角色、模拟对端身份、通告周期与有效期。"""
+
+    peer_system_id: str = Field(description="模拟对端的系统 ID（本端学到的对端身份）")
+    peer_agg_key: int = Field(ge=0, le=65535, description="模拟对端的聚合键")
+    local_role: Literal["active", "passive"] = Field(
+        default="active",
+        description="本端 LACP 角色：active=周期主动发报；passive=只在对端通告到达时应答",
+    )
+    peer_role: Literal["active", "passive"] = Field(
+        default="passive",
+        description="模拟对端角色：active=周期主动发报；passive=收到本端通告才应答；双被动保持静默",
+    )
+    period_seconds: Optional[float] = Field(
+        default=None, gt=0,
+        description="本口通告周期（虚拟秒），两个方向共用；缺省取 /config 的 tick_interval",
+    )
+    valid_ttl_seconds: Optional[float] = Field(
+        default=None, gt=0,
+        description="通告有效期（虚拟秒），两个方向共用；缺省取 3 倍周期",
+    )
+    immediate_partner_update: bool = Field(
+        default=True,
+        description="主动端学到对端身份后，true=当拍补发一份带对端身份的通告；false=等下一周期",
+    )
+    local_tx_paused: bool = Field(default=False, description="初始即暂停本端方向的通告")
+    peer_tx_paused: bool = Field(default=False, description="初始即暂停模拟对端方向的通告")
+    probe_host: str = Field(default="127.0.0.1", description="试发 UDP 探测的目标主机")
+    probe_port: int = Field(default=9101, ge=1, le=65535, description="试发 UDP 探测的目标端口")
+
+    @field_validator("peer_system_id")
+    @classmethod
+    def _check_sys_ids(cls, v: str) -> str:
+        return normalize_system_id(v)
+
+
+class LinkPatchIn(BaseModel):
+    """对已有双端链路的局部调整：暂停/恢复某一方向的通告、切换即时补发策略。"""
+
+    local_tx_paused: Optional[bool] = Field(
+        default=None, description="暂停(true)/恢复(false) 本端方向的通告；恢复后会补发一条"
+    )
+    peer_tx_paused: Optional[bool] = Field(
+        default=None, description="暂停(true)/恢复(false) 模拟对端方向的通告；恢复后会补发一条"
+    )
+    immediate_partner_update: Optional[bool] = Field(
+        default=None, description="主动端学到对端身份后的策略：true=当拍补发，false=等下一周期"
+    )
 
 
 class AdvanceIn(BaseModel):

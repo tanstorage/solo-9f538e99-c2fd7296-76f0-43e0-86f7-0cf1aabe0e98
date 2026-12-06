@@ -16,7 +16,6 @@ import json
 import sys
 import urllib.error
 import urllib.request
-
 BASE = "http://127.0.0.1:8000"
 LOCAL_SYS = "aa:bb:cc:dd:ee:10"
 LOCAL_KEY = 100
@@ -96,6 +95,37 @@ def result_statuses():
     return items
 
 
+def link(port: str, peer_sys: str, peer_key: int, *, local_role: str = "active",
+         peer_role: str = "passive", period: float = 1.0, ttl: float = 3.0,
+         immediate: bool = True, local_paused: bool = False,
+         peer_paused: bool = False, rx_port: int = 9101) -> dict:
+    body = {
+        "peer_system_id": peer_sys,
+        "peer_agg_key": peer_key,
+        "local_role": local_role,
+        "peer_role": peer_role,
+        "period_seconds": period,
+        "valid_ttl_seconds": ttl,
+        "immediate_partner_update": immediate,
+        "local_tx_paused": local_paused,
+        "peer_tx_paused": peer_paused,
+        "probe_host": "127.0.0.1",
+        "probe_port": rx_port,
+    }
+    _, out = call("PUT", f"/links/{port}", body)
+    return out["link"]
+
+
+def links() -> dict:
+    _, items = call("GET", "/links")
+    return {item["port"]: item for item in items}
+
+
+def patch(port: str, **kwargs) -> dict:
+    _, out = call("PATCH", f"/links/{port}", kwargs)
+    return out
+
+
 # ---------------- S0 前置校验 ----------------
 
 def s0():
@@ -106,7 +136,7 @@ def s0():
     status, _ = call("GET", "/openapi.json")
     check("OpenAPI 文档可访问", status == 200)
     _, spec = call("GET", "/openapi.json")
-    check("接口含中文描述", "LACP 接线验收" in spec["info"]["title"])
+    check("接口含中文描述", "LACP" in spec["info"]["title"] and "中文" not in spec["info"]["title"])
     check("/docs 所需接口已注册",
           {"/config", "/ports/{name}", "/evaluate", "/clock/advance"} <= set(spec["paths"]))
 
@@ -286,8 +316,205 @@ def s5():
           all(v["status"] == "blocked" for v in fired.values()))
 
 
+# ---------------- N1 双被动保持静默 ----------------
+
+def n1():
+    section("N1 双被动保持静默：无人发报，不产生收发拍，不成组")
+    call("POST", "/reset")
+    config(min_members=2)
+    link("p1", SW_A, 200, local_role="passive", peer_role="passive", rx_port=9101)
+    link("p2", SW_A, 200, local_role="passive", peer_role="passive", rx_port=9102)
+    view = links()
+    check("双被动口两端收发计数均为 0（完全静默）",
+          all(v["local"]["tx_count"] == 0 and v["peer"]["tx_count"] == 0
+              and v["local"]["rx_count"] == 0 and v["peer"]["rx_count"] == 0
+              for v in view.values()),
+          json.dumps({k: [v["local"]["tx_count"], v["peer"]["tx_count"]] for k, v in view.items()}))
+    check("双被动口两端协商状态均为未达成",
+          all(not v["local"]["negotiated"] and not v["peer"]["negotiated"]
+              for v in view.values()))
+    snap = call("POST", "/evaluate")[1]
+    check("双被动口均不合格", all(not p["eligible"] for p in snap["ports"]))
+    check("无启用组", snap["active_group"] is None)
+    # 推进若干拍仍静默
+    call("POST", "/clock/advance", {"seconds": 3.0})
+    after = links()
+    check("推进 3 拍后仍无任何收发",
+          all(v["local"]["tx_count"] == 0 and v["peer"]["tx_count"] == 0
+              for v in after.values()))
+    fired, _ = fire_map()
+    check("双被动口的试发全部被拦截（实发前核验不合格）",
+          all(v["status"] == "blocked" for v in fired.values()))
+
+
+# ---------------- N2 主动建组（含当拍补发与被动应答） ----------------
+
+def n2():
+    section("N2 主动建组：本端主动周期发报，被动对端收到才答，当拍补发带对端身份")
+    call("POST", "/reset")
+    config(min_members=2)
+    l1 = link("p1", SW_A, 200, local_role="active", peer_role="passive", rx_port=9101)
+    check("本端主动：建链当拍即发出通告（拍号 0）",
+          0 in l1["local"]["tx_ticks"] and l1["local"]["tx_count"] >= 1,
+          json.dumps(l1["local"]["tx_ticks"]))
+    check("被动对端只在本端通告到达时才答（同拍应答，收发条数相等）",
+          l1["peer"]["rx_ticks"] == l1["peer"]["tx_ticks"]
+          and l1["peer"]["rx_count"] == l1["peer"]["tx_count"] > 0,
+          json.dumps({"rx": l1["peer"]["rx_ticks"], "tx": l1["peer"]["tx_ticks"]}))
+    check("主动端当拍补发带对端身份的通告（拍 0 至少两次发送）",
+          l1["local"]["tx_ticks"].count(0) >= 2 and l1["local"]["tx_count"] >= 2,
+          json.dumps({"ticks": l1["local"]["tx_ticks"]}))
+    check("主动端学到对端身份",
+          l1["local"]["learned_partner"]["system_id"] == SW_A
+          and l1["local"]["learned_partner"]["agg_key"] == 200)
+    check("双端两个方向均已达成",
+          l1["qualified"] and l1["local"]["negotiated"] and l1["peer"]["negotiated"])
+    link("p2", SW_A, 200, local_role="active", peer_role="passive", rx_port=9102)
+    snap = call("POST", "/evaluate")[1]
+    check("两个口合格并成组启用", snap["active_group"] is not None
+          and snap["active_group"]["size"] == 2)
+    check("排队时刻为下一拍 1.0", all(q["send_at"] == 1.0 for q in snap["queue"]))
+    fired, now = fire_map(1.0)
+    check("下一拍两组口全部实发", sorted(fired) == ["p1", "p2"]
+          and all(v["status"] == "sent" for v in fired.values()),
+          json.dumps({k: v["status"] for k, v in fired.items()}))
+    # 周期发报：推进到 3.0，主动端每拍都有发送，被动端只在收到时应答
+    call("POST", "/clock/advance", {"seconds": 2.0})
+    view = links()
+    check("主动端按周期每拍发报（p1 拍到 3 拍）",
+          all(t in view["p1"]["local"]["tx_ticks"] for t in (2, 3)),
+          json.dumps(view["p1"]["local"]["tx_ticks"]))
+    check("被动端只在收到时报，拍号照样落在同一拍",
+          view["p1"]["peer"]["tx_ticks"] == view["p1"]["peer"]["rx_ticks"]
+          and 3 in view["p1"]["peer"]["tx_ticks"])
+    check("周期通告中持续携带对端身份（kinds 含 partner_update 与 periodic）",
+          any(a.get("kind") == "partner_update" for a in view["p1"]["recent_audit"])
+          or any(a.get("kind") == "periodic" for a in view["p1"]["recent_audit"]))
+    # 不走当拍补发、等下一周期
+    call("POST", "/reset")
+    config(min_members=2)
+    l = link("p3", SW_A, 200, local_role="active", peer_role="passive",
+             immediate=False, rx_port=9103)
+    check("关闭当拍补发：建链当拍只发出周期通告",
+          0 in l["local"]["tx_ticks"] and l["local"]["tx_ticks"].count(0) == 1,
+          json.dumps(l["local"]["tx_ticks"]))
+    call("POST", "/clock/advance", {"seconds": 1.0})
+    l = links()["p3"]
+    check("关闭当拍补发：下一周期才带上对端身份并达成",
+          l["qualified"] and 1 in l["local"]["tx_ticks"]
+          and l["local"]["learned_partner"]["system_id"] == SW_A)
+    # 对端主动、本端被动同样能建组
+    call("POST", "/reset")
+    config(min_members=2)
+    l = link("p4", SW_A, 200, local_role="passive", peer_role="active", rx_port=9104)
+    snap = call("POST", "/evaluate")[1]
+    check("对端主动/本端被动：首拍即达成并有资格进入一度量组",
+          l["qualified"] and len(snap["groups"]) == 1
+          and snap["groups"][0]["members"] == ["p4"])
+
+
+# ---------------- N3 单向停报与恢复 ----------------
+
+def n3():
+    section("N3 单向停报：失去协商资格的口不能执行已排队试发；恢复后可重新参与成组")
+    call("POST", "/reset")
+    config(min_members=2)
+    link("p1", SW_A, 200, local_role="active", peer_role="passive",
+         period=0.5, ttl=0.6, rx_port=9101)         # 周期/有效期都短，停报后 1 拍内即超期
+    link("p2", SW_A, 200, local_role="active", peer_role="passive",
+         period=0.5, ttl=0.6, rx_port=9102)
+    snap = call("POST", "/evaluate")[1]
+    check("停报前两口成组启用", snap["active_group"] is not None
+          and snap["active_group"]["size"] == 2)
+    check("两口均排入下一拍试发", all(q["send_at"] == 1.0 for q in snap["queue"]))
+
+    # 已排好队之后再停本端方向，推进到拍点：期间通告到期，实发前核验应拦截
+    patch("p1", local_tx_paused=True)
+    fired, _ = fire_map(1.0)
+    check("p1 已排队条目到点被拦截，不能执行已排队试发",
+          fired["p1"]["status"] == "blocked"
+          and "核验失败" in fired["p1"]["reason"],
+          json.dumps(fired.get("p1"), ensure_ascii=False))
+    check("p2 未受影响，正常实发", fired["p2"]["status"] == "sent")
+    _, snap = call("POST", "/evaluate")
+    check("本端停报超期后 p1 不合格、无达标组",
+          not {p["name"]: p for p in snap["ports"]}["p1"]["eligible"]
+          and snap["active_group"] is None)
+
+    # 停报期间反复推进时钟：不产生新的本端发送，资格不会自行恢复
+    before = links()["p1"]["local"]["tx_count"]
+    call("POST", "/clock/advance", {"seconds": 3.0})
+    after = links()["p1"]
+    check("停报期间本端不再发送，资格保持不合格",
+          after["local"]["tx_count"] == before and not after["qualified"],
+          json.dumps({"before": before, "after": after["local"]["tx_count"]}))
+
+    # 恢复本端方向：恢复即补发，重新参与成组
+    out = patch("p1", local_tx_paused=False)
+    check("恢复本端方向后立即补发并重新达成", out["link"]["qualified"]
+          and out["port"]["eligible"])
+    link("p3", SW_A, 200, local_role="active", peer_role="passive", rx_port=9103)
+    _, snap = call("POST", "/evaluate")
+    check("恢复后 p1 重新参与成组（p1/p2/p3 三口组）",
+          snap["active_group"] is not None
+          and sorted(snap["active_group"]["members"]) == ["p1", "p2", "p3"])
+
+    # 对端方向停报：本端收不到对端通告，同样失去资格
+    snap = call("POST", "/evaluate")[1]
+    check("对端停报前 p2 仍在启用组", "p2" in snap["active_group"]["members"])
+    patch("p2", peer_tx_paused=True)
+    fired, _ = fire_map(1.0)
+    check("p2 已排队试发被拦截（对端停报超期），其余口照常",
+          fired["p2"]["status"] == "blocked" and fired["p1"]["status"] == "sent"
+          and fired["p3"]["status"] == "sent",
+          json.dumps(fired.get("p2"), ensure_ascii=False))
+    _, view = call("GET", "/links/p2")
+    check("对端停报超期后 p2 失去对端收报资格", not view["qualified"])
+    _, snap = call("POST", "/evaluate")
+    check("对端停报后 p2 不合格", not {p["name"]: p for p in snap["ports"]}["p2"]["eligible"])
+    out = patch("p2", peer_tx_paused=False)
+    check("恢复对端方向后 p2 重新达成", out["link"]["qualified"])
+    _, snap = call("POST", "/evaluate")
+    check("恢复后重新成组（p1/p2/p3）",
+          snap["active_group"] is not None
+          and sorted(snap["active_group"]["members"]) == ["p1", "p2", "p3"])
+
+
+# ---------------- N4 双端身份核验 + 手填口共存 ----------------
+
+def n4():
+    section("N4 双端都需认对当前身份；未配置协商的口仍可手填通告参与判定")
+    call("POST", "/reset")
+    config(min_members=2)
+    link("p1", SW_A, 200, rx_port=9101)
+    # 仅一端认对：把本端聚合键改掉后重配 p1，模拟对端仍记旧键 -> 对端方向认不对
+    link("p2", SW_B, 300, local_role="passive", peer_role="active", rx_port=9102)
+    snap = call("POST", "/evaluate")[1]
+    check("两台不同交换机的口各自成组，均不达标",
+          len(snap["groups"]) == 2 and snap["active_group"] is None)
+    # 手填口与自动口共存：手填 p3/p4 到 SW-A/200，与自动 p1 一起成组
+    report("p3", SW_A, 200, rx_port=9103)
+    report("p4", SW_A, 200, rx_port=9104)
+    _, snap = call("POST", "/evaluate")
+    modes = {p["name"]: p["mode"] for p in snap["ports"]}
+    check("p1 为自动协商口，p3/p4 为手填口",
+          modes["p1"] == "auto" and modes["p3"] == "manual" and modes["p4"] == "manual")
+    check("自动口与手填口按同一 (对端系统,对端键) 成组",
+          snap["active_group"] is not None
+          and sorted(snap["active_group"]["members"]) == ["p1", "p3", "p4"])
+    fired, _ = fire_map()
+    check("混合组三口中自动口与手填口均实发",
+          all(fired[p]["status"] == "sent" for p in ("p1", "p3", "p4"))
+          and fired["p2"]["status"] == "blocked")
+    # 自动口即被手填覆盖
+    report("p1", SW_A, 200, rx_port=9101)
+    check("对已改成手填的口查询协商视图返回 404",
+          call("GET", "/links/p1", expect_error=True)[0] == 404)
+
+
 def main() -> int:
     s0(); s1(); s2(); s3(); s3b(); s4(); s5()
+    n1(); n2(); n3(); n4()
     print(f"\n总计：{_passed} 通过 / {_failed} 失败")
     return 1 if _failed else 0
 

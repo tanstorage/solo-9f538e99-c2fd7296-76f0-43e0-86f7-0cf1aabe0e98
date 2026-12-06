@@ -164,6 +164,42 @@ def schedule_next(
         )
 
 
+def build_groups_from_signatures(
+    signatures: Dict[str, Tuple[str, int]],
+) -> Dict[Tuple[str, int], List[str]]:
+    """按各口的 (对端系统 ID, 对端聚合键) 成组，供自动协商口与手填口统一使用。"""
+    groups: Dict[Tuple[str, int], List[str]] = {}
+    for name in sorted(signatures):
+        groups.setdefault(signatures[name], []).append(name)
+    return groups
+
+
+def schedule_targets(
+    queue: Dict[str, QueueItem],
+    targets: Dict[str, dict],
+    cfg: Config,
+    now: float,
+    active_sig: Optional[Tuple[str, int]],
+    active_members: List[str],
+) -> None:
+    """为每个口安排/顶替下一拍试发条目（targets 含对端身份与探测目标）。"""
+    send_at = next_tick(now, cfg.tick_interval)
+    queue.clear()
+    member_set = set(active_members)
+    for name in sorted(targets):
+        t = targets[name]
+        queue[name] = QueueItem(
+            port=name,
+            send_at=send_at,
+            group_sig=active_sig if name in member_set else None,
+            peer_system_id=t["peer_system_id"],
+            peer_agg_key=t["peer_agg_key"],
+            probe_host=t["probe_host"],
+            probe_port=t["probe_port"],
+            scheduled_at=now,
+        )
+
+
 def due_items(queue: Dict[str, QueueItem], now: float) -> List[QueueItem]:
     """取出到达发送时刻的排队条目，按 (时刻, 口名) 排序。"""
     return sorted(

@@ -1,7 +1,7 @@
 services:
   lacp-acceptance:
     build: .
-    image: lacp-acceptance:1.0.0
+    image: lacp-acceptance:2.0.0
     container_name: lacp-acceptance
     ports:
       - "8000:8000"

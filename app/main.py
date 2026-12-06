@@ -15,7 +15,7 @@ from typing import List, Optional
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import RedirectResponse
 
-from .models import AdvanceIn, ConfigIn, PortReportIn
+from .models import AdvanceIn, ConfigIn, LinkIn, LinkPatchIn, PortReportIn
 from .probe import ReceiverManager, send_probe
 from .state import store
 
@@ -38,15 +38,18 @@ def _parse_probe_ports() -> dict:
 
 
 app = FastAPI(
-    title="LACP 接线验收 API",
+    title="LACP 双端协商验收 API",
     description=(
-        "聚合口三根上联线可能接到不同交换机时的 LACP 接线验收服务。"
-        "只把**通告未过期、已同步且认对本端**的口纳入候选；"
-        "对端系统 ID 与聚合键都相同的口才可成组；组员达到最少成员数才启用，"
-        "且同时只开一组。选端口约在下一拍试发，推进虚拟时钟后，"
-        "只有届时仍在启用组的口才实发本地 UDP 探测。"
+        "模拟新交换机以 LACP 接入后能否自行建组。每个成员口可配置一条双端协商链路："
+        "按成员口设置模拟对端的系统 ID/聚合键、本端与对端的**主动/被动**角色，"
+        "以及各自的通告周期与有效期；通告经本地 UDP 回环按虚拟时钟收发。"
+        "本端主动则周期发报，被动对端收到才答；**双被动保持静默**。主动端学到对端身份后"
+        "可当拍补发带对端身份的通告，也可等下一周期。两个方向收到的通告都未过期、"
+        "且各自认对对方**当前**系统 ID 与聚合键，该口才算合格成员，随后参与成组、选唯一启用组"
+        "与下一拍 UDP 试发。也可暂停任一方向的通告；失去协商资格的口不能执行已排队试发，"
+        "恢复通告后可重新参与成组。未被配置为协商链路的口仍可手填通告参与判定。"
     ),
-    version="1.0.0",
+    version="2.0.0",
 )
 
 
@@ -87,7 +90,43 @@ def delete_port(name: str) -> dict:
     return {"deleted": name}
 
 
-@app.get("/ports", summary="查看所有成员口的实时判定")
+@app.put("/links/{name}", summary="按成员口配置双端协商：对端身份、主被动角色、通告周期与有效期")
+def put_link(name: str, body: LinkIn) -> dict:
+    try:
+        return store.put_link(name, body.model_dump())
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/links/{name}", summary="暂停/恢复某一方向的通告，或切换即时补发策略")
+def patch_link(name: str, body: LinkPatchIn) -> dict:
+    try:
+        return store.patch_link(name, body.model_dump())
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/links", summary="双端协商视图：每口的收发拍、对端身份、两个方向的协商状态")
+def list_links() -> List[dict]:
+    try:
+        return store.snapshot()["links"]
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/links/{name}", summary="查看单个口的双端协商状态")
+def get_link(name: str) -> dict:
+    try:
+        snap = store.snapshot()
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    for link in snap["links"]:
+        if link["port"] == name:
+            return link
+    raise HTTPException(status_code=404, detail=f"口 {name} 未配置双端协商")
+
+
+@app.get("/ports", summary="查看所有成员口的实时判定（自动协商口含两端状态）")
 def list_ports() -> List[dict]:
     try:
         return store.snapshot()["ports"]
