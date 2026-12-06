@@ -1,0 +1,23 @@
+services:
+  lacp-acceptance:
+    build: .
+    image: lacp-acceptance:1.0.0
+    container_name: lacp-acceptance
+    ports:
+      - "8000:8000"
+      - "9101:9101/udp"
+      - "9102:9102/udp"
+      - "9103:9103/udp"
+      - "9104:9104/udp"
+    environment:
+      # 模拟四台对端交换机的 UDP 接收端口（接在不同交换机的口指向不同端口）
+      PROBE_RX_PORT_SW_A: "9101"
+      PROBE_RX_PORT_SW_B: "9102"
+      PROBE_RX_PORT_SW_C: "9103"
+      PROBE_RX_PORT_SW_D: "9104"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/openapi.json', timeout=2).status==200 else 1)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
